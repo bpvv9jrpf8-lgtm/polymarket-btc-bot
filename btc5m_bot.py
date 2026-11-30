@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""
+BTC 5-minute Up/Down -- data collector + multi-strategy PAPER trader
+for Polymarket US.
+
+This script NEVER places real orders. It reads public market data, records
+it, and runs several strategies side by side with fake money so the data
+can show which (if any) has a real edge before any real cash is risked.
+
+Commands:
+    python btc5m_bot.py inspect              # which BTC markets it finds
+    python btc5m_bot.py run [--minutes N]    # collect + paper trade
+    python btc5m_bot.py report               # results per strategy -> REPORT.md
+"""
+
+import csv
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+
+# ------------------------------------------------------------------ settings
+SEARCH_QUERIES = ["bitcoin up or down", "btc up or down", "bitcoin 5 minute"]
+SLUG_MUST_CONTAIN = ["btc"]
+SLUG_ANY_OF = ["5m", "5-min", "5min", "five-min"]
+
+POLL_SEC = 5
+WINDOW_SEC = 300
+CONTRACTS = 10                 # paper size per trade
+FEE_COEF = 0.0695              # taker fee = coef * n * p * (1 - p)
+TAKER_REBATE = 0.70            # API promo through Dec 31, 2026
+
+DATA_DIR = "data"
+TRADES_FILE = os.path.join(DATA_DIR, "paper_trades.csv")
+REPORT_FILE = "REPORT.md"
+
+# ------------------------------------------------------------------ utils
+
+
+def log(msg):
+    print(f"[{datetime.now(timezone.utc).strftime('%H:%M:%S')}Z] {msg}", flush=True)
+
+
+def num(x):
+    if x is None:
+        return None
+    if isinstance(x, dict):
+        for k in ("value", "price", "px", "amount"):
+            if k in x:
+                return num(x[k])
+        return None
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def to_ts(x):
+    if x is None:
+        return None
+    if isinstance(x, (int, float)) or (isinstance(x, str) and x.isdigit()):
+        v = float(x)
+        return v / 1000 if v > 1e12 else v
+    if isinstance(x, str):
+        try:
+            return datetime.fromisoformat(x.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def walk(obj):
+    if isinstance(obj, dict):
+        yield obj
+        for v in obj.values():
+            yield from walk(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from walk(v)
+
+
+def http_json(url, timeout=6):
+    req = urllib.request.Request(url, headers={"User-Agent": "btc5m-research"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def append_csv(path, row, header):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    new = not os.path.exists(path)
+    with open(path, "a", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(header)
+        w.writerow(row)
+
+
+# ------------------------------------------------------------------ market data
+
+
+def slug_matches(slug):
+    s = slug.lower()
+    return all(w in s for w in SLUG_MUST_CONTAIN) and any(w in s for w in SLUG_ANY_OF)
+
+
+def market_end(m):
+    for k in ("endDate", "endTime", "closeTime", "expirationTime",
+              "expirationDate", "resolutionTime", "settlementTime"):
+        t = to_ts(m.get(k))
+        if t:
+            return t
+    mt = re.search(r"(\d{10})$", m.get("slug", ""))
+    if mt:  # slug ending in the window's start time
+        return int(mt.group(1)) + WINDOW_SEC
+    return None
+
+
+def find_btc_markets(client):
+    found = {}
+    sources = []
+    for q in SEARCH_QUERIES:
+        try:
+            sources.append(client.search.query({"query": q}))
+        except Exception as e:
+            log(f"search '{q}' failed: {e}")
+    for params in ({"limit": 200, "active": True}, {"limit": 200}):
+        try:
+            sources.append(client.markets.list(params))
+            break
+        except Exception as e:
+            log(f"markets.list {params} failed: {e}")
+    for src in sources:
+        for d in walk(src):
+            slug = d.get("slug")
+            if isinstance(slug, str) and slug_matches(slug):
+                found[slug] = d
+    return list(found.values())
+
+
+def pick_current(markets, now):
+    live = [(market_end(m), m) for m in markets]
+    live = [(t, m) for t, m in live if t and t > now]
+    if live:
+        t, m = min(live, key=lambda x: x[0])
+        return m["slug"], t
+    if markets:
+        return markets[0]["slug"], (now // WINDOW_SEC + 1) * WINDOW_SEC
+    return None, None
+
+
+def get_bbo(client, slug):
+    try:
+        md = client.markets.bbo(slug).get("marketData") or {}
+    except Exception as e:
+        log(f"bbo failed for {slug}: {e}")
+        return None, None, None
+    return num(md.get("bestBid")), num(md.get("bestAsk")), num(md.get("lastTradePx"))
+
+
+def btc_spot():
+    """Coinbase spot. Polymarket settles on Chainlink, so this approximates."""
+    try:
+        return float(http_json("https://api.coinbase.com/v2/prices/BTC-USD/spot")
+                     ["data"]["amount"])
+    except Exception:
+        return None
+
+
+def btc_candles_1m(n=20):
+    """Last n CLOSED 1-minute candles, oldest first:
+    dicts with t, open, high, low, close, volume."""
+    try:
+        raw = http_json("https://api.exchange.coinbase.com/products/BTC-USD/"
+                        "candles?granularity=60")
+    except Exception:
+        return []
+    now_min = int(time.time()) // 60 * 60
+    rows = [r for r in raw if r[0] < now_min]          # drop the forming candle
+    rows = sorted(rows, key=lambda r: r[0])[-n:]
+    return [{"t": r[0], "low": r[1], "high": r[2], "open": r[3],
+             "close": r[4], "volume": r[5]} for r in rows]
+
+
+def fee(price, n):
+    return FEE_COEF * n * price * (1 - price) * (1 - TAKER_REBATE)
+
+
+# ------------------------------------------------------------------ strategies
+# Each strategy looks at the window once, at `at_sec` seconds in, and returns
+# ("UP" | "DOWN", price) or None. Buying DOWN costs (1 - best bid).
+
+
+def up_cost(c):
+    return c["ask"]
+
+
+def down_cost(c):
+    return None if c["bid"] is None else round(1 - c["bid"], 4)
+
+
+def move_pct(c):
+    if not (c["btc_start"] and c["btc"]):
+        return None
+    return (c["btc"] - c["btc_start"]) / c["btc_start"] * 100
+
+
+def s_momentum(c):
+    """BTC already moved >= 0.05% two minutes in -> follow it, max 70c."""
+    m = move_pct(c)
+    if m is None:
+        return None
+    if m >= 0.05 and up_cost(c) and up_cost(c) <= 0.70:
+        return "UP", up_cost(c)
+    if m <= -0.05 and down_cost(c) and down_cost(c) <= 0.70:
+        return "DOWN", down_cost(c)
+    return None
+
+
+def s_late_favorite(c):
+    """One minute left, a side priced 80-93c and BTC agrees -> buy the favorite."""
+    m = move_pct(c)
+    if m is None:
+        return None
+    u, d = up_cost(c), down_cost(c)
+    if u and 0.80 <= u <= 0.93 and m > 0.02:
+        return "UP", u
+    if d and 0.80 <= d <= 0.93 and m < -0.02:
+        return "DOWN", d
+    return None
+
+
+def s_fade(c):
+    """Market priced a side >= 75c but BTC has barely moved -> buy the cheap side."""
+    m = move_pct(c)
+    if m is None or abs(m) > 0.03:
+        return None
+    u, d = up_cost(c), down_cost(c)
+    if u and u >= 0.75 and d and d <= 0.30:
+        return "DOWN", d
+    if d and d >= 0.75 and u and u <= 0.30:
+        return "UP", u
+    return None
+
+
+def s_candles(c):
+    """Candle read: 4 of last 5 one-minute candles the same colour, the last
+    candle closing near its extreme, volume rising, and price above/below the
+    10-candle average -> trade with the trend, max 65c."""
+    k = c["candles"]()
+    if len(k) < 12:
+        return None
+    last5, last = k[-5:], k[-1]
+    greens = sum(1 for x in last5 if x["close"] > x["open"])
+    reds = sum(1 for x in last5 if x["close"] < x["open"])
+    sma10 = sum(x["close"] for x in k[-10:]) / 10
+    vol_recent = (k[-1]["volume"] + k[-2]["volume"]) / 2
+    vol_base = sum(x["volume"] for x in k[-12:-2]) / 10
+    rng = last["high"] - last["low"]
+    if rng <= 0 or vol_recent < vol_base:
+        return None
+    close_pos = (last["close"] - last["low"]) / rng     # 1 = closed at high
+    m = move_pct(c) or 0
+    if greens >= 4 and close_pos >= 0.6 and last["close"] > sma10 and m >= 0:
+        u = up_cost(c)
+        return ("UP", u) if u and u <= 0.65 else None
+    if reds >= 4 and close_pos <= 0.4 and last["close"] < sma10 and m <= 0:
+        d = down_cost(c)
+        return ("DOWN", d) if d and d <= 0.65 else None
+    return None
+
+
+STRATEGIES = [
+    {"name": "momentum", "at_sec": 120, "fn": s_momentum},
+    {"name": "late_favorite", "at_sec": 240, "fn": s_late_favorite},
+    {"name": "fade", "at_sec": 100, "fn": s_fade},
+    {"name": "candles", "at_sec": 125, "fn": s_candles},
+]
+DECIDE_GRACE_SEC = 30   # a strategy gets this long after at_sec to act
+
+# ------------------------------------------------------------------ settlement
+
+TRADE_HEADER = ["window_end_utc", "strategy", "slug", "side", "entry_price",
+                "contracts", "fee", "seconds_in", "btc_start", "btc_entry",
+                "btc_end", "up_won", "won", "pnl", "method"]
+
+
+def resolve_outcome(client, pos):
+    try:
+        s = num(client.markets.settlement(pos["slug"]).get("settlement"))
+    except Exception:
+        s = None
+    if s is not None and 0 <= s <= 1:
+        return s >= 0.5, "settlement"
+    if pos.get("btc_end") and pos.get("btc_start"):
+        return pos["btc_end"] > pos["btc_start"], "approx_btc"
+    return None, "unknown"
+
+
+def record_trade(pos, up_won, method):
+    won = None if up_won is None else (up_won == (pos["side"] == "UP"))
+    pnl = "" if won is None else round(
+        (pos["n"] if won else 0) - pos["n"] * pos["price"] - pos["fee"], 4)
+    append_csv(TRADES_FILE, [
+        datetime.fromtimestamp(pos["end"], timezone.utc).isoformat(),
+        pos["strategy"], pos["slug"], pos["side"], pos["price"], pos["n"],
+        round(pos["fee"], 4), pos["seconds_in"], pos["btc_start"],
+        pos["btc_entry"], pos.get("btc_end"), up_won, won, pnl, method],
+        TRADE_HEADER)
+    log(f"SETTLED [{pos['strategy']}] {pos['side']} @ {pos['price']:.2f} -> "
+        f"{'WIN' if won else 'LOSS' if won is False else '?'} pnl={pnl} ({method})")
+
+
+# ------------------------------------------------------------------ commands
+
+
+def cmd_inspect(client):
+    markets = find_btc_markets(client)
+    if not markets:
+        print("No matching markets. Raw search output:")
+        try:
+            print(json.dumps(client.search.query({"query": SEARCH_QUERIES[0]}),
+                             default=str, indent=1)[:4000])
+        except Exception as e:
+            print("search error:", e)
+        try:
+            print(json.dumps(client.markets.list({"limit": 5}), default=str,
+                             indent=1)[:3000])
+        except Exception as e:
+            print("markets.list error:", e)
+        return
+    now = time.time()
+    for m in markets[:15]:
+        end = market_end(m)
+        print(f"{m['slug']:<55} {f'{end - now:.0f}s left' if end else 'end ?'}")
+    slug, _ = pick_current(markets, now)
+    print(f"\nCurrent pick: {slug}")
+    print("BBO:", get_bbo(client, slug))
+    try:
+        print("Raw BBO:", json.dumps(client.markets.bbo(slug), default=str)[:1500])
+    except Exception as e:
+        print("bbo error:", e)
+    print("Raw market:", json.dumps(markets[0], default=str)[:2000])
+    print("BTC spot:", btc_spot(), "| candles:", len(btc_candles_1m()))
+
+
+def cmd_run(client, minutes=None):
+    deadline = time.time() + minutes * 60 if minutes else None
+    log(f"Paper trading started ({len(STRATEGIES)} strategies) -- NO real orders.")
+    slug = end = btc_start = None
+    late_join = False
+    decided, positions, pending = set(), [], []
+
+    while True:
+        now = time.time()
+
+        if slug is None or now >= end:
+            if positions:
+                btc_end = btc_spot()
+                for p in positions:
+                    p["btc_end"] = btc_end
+                pending.extend(positions)
+                positions = []
+            if deadline and now >= deadline:
+                break
+            slug, end = pick_current(find_btc_markets(client), now)
+            if not slug:
+                log("No BTC 5-min market found; retry in 30s.")
+                slug = None
+                time.sleep(30)
+                continue
+            late_join = now - (end - WINDOW_SEC) > 15
+            btc_start = None if late_join else btc_spot()
+            decided = set()
+            cache = {}
+            log(f"Window {slug} ends in {end - now:.0f}s"
+                f"{' (joined late, watching only)' if late_join else ''}")
+
+        bid, ask, last = get_bbo(client, slug)
+        btc = btc_spot()
+        into = now - (end - WINDOW_SEC)
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        append_csv(os.path.join(DATA_DIR, f"ticks-{day}.csv"),
+                   [datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    slug, round(into), btc, bid, ask, last],
+                   ["utc", "slug", "seconds_in", "btc", "bid", "ask", "last"])
+
+        if not late_join:
+            ctx = {"btc_start": btc_start, "btc": btc, "bid": bid, "ask": ask,
+                   "into": into,
+                   "candles": lambda: cache.setdefault("k", btc_candles_1m())}
+            for s in STRATEGIES:
+                if s["name"] in decided or into < s["at_sec"]:
+                    continue
+                if into > s["at_sec"] + DECIDE_GRACE_SEC:
+                    decided.add(s["name"])
+                    continue
+                try:
+                    sig = s["fn"](ctx)
+                except Exception as e:
+                    log(f"strategy {s['name']} error: {e}")
+                    sig = None
+                if sig:
+                    side, price = sig
+                    positions.append({
+                        "strategy": s["name"], "slug": slug, "end": end,
+                        "side": side, "price": price, "n": CONTRACTS,
+                        "fee": fee(price, CONTRACTS), "seconds_in": round(into),
+                        "btc_start": btc_start, "btc_entry": btc})
+                    decided.add(s["name"])
+                    log(f"PAPER BUY [{s['name']}] {side} {CONTRACTS} @ {price:.2f}")
+
+        for p in pending[:]:
+            if now > p["end"] + 20:
+                up_won, method = resolve_outcome(client, p)
+                if method != "unknown" or now > p["end"] + 600:
+                    record_trade(p, up_won, method)
+                    pending.remove(p)
+
+        time.sleep(POLL_SEC)
+
+    # Finish settling before exit (max ~3 minutes).
+    stop = time.time() + 180
+    while pending and time.time() < stop:
+        time.sleep(15)
+        for p in pending[:]:
+            if time.time() > p["end"] + 20:
+                up_won, method = resolve_outcome(client, p)
+                if method != "unknown" or time.time() > stop - 15:
+                    record_trade(p, up_won, method)
+                    pending.remove(p)
+    log("Run finished.")
+
+
+def cmd_report():
+    lines = ["# BTC 5-min paper trading report", "",
+             f"Updated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC",
+             "", "Paper money only. No real orders.", ""]
+    rows = []
+    if os.path.exists(TRADES_FILE):
+        with open(TRADES_FILE) as f:
+            rows = [r for r in csv.DictReader(f) if r["pnl"] != ""]
+    if not rows:
+        lines.append("No settled trades yet.")
+    else:
+        lines += ["| Strategy | Trades | Win rate | Break-even | P&L ($) | Return | Worst losing streak |",
+                  "|---|---|---|---|---|---|---|"]
+        names = sorted({r["strategy"] for r in rows})
+        for name in names + ["ALL"]:
+            rs = rows if name == "ALL" else [r for r in rows if r["strategy"] == name]
+            n = len(rs)
+            wins = sum(r["won"] == "True" for r in rs)
+            pnl = sum(float(r["pnl"]) for r in rs)
+            cost = sum(float(r["entry_price"]) * float(r["contracts"]) for r in rs)
+            be = sum(float(r["entry_price"]) for r in rs) / n
+            streak = cur = 0
+            for r in rs:
+                cur = cur + 1 if r["won"] == "False" else 0
+                streak = max(streak, cur)
+            lines.append(f"| {name} | {n} | {wins / n:.1%} | {be:.1%} | "
+                         f"{pnl:+.2f} | {pnl / cost:+.1%} | {streak} |")
+        lines += ["", "**How to read:** a strategy is only interesting if its win rate "
+                  "beats its break-even AND it has 200+ trades. Fewer trades = luck."]
+    text = "\n".join(lines) + "\n"
+    with open(REPORT_FILE, "w") as f:
+        f.write(text)
+    print(text)
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "run"
+    if cmd == "report":
+        return cmd_report()
+    from polymarket_us import PolymarketUS
+    client = PolymarketUS()
+    if cmd == "inspect":
+        cmd_inspect(client)
+    elif cmd == "run":
+        minutes = None
+        if "--minutes" in args:
+            minutes = float(args[args.index("--minutes") + 1])
+        try:
+            cmd_run(client, minutes)
+        except KeyboardInterrupt:
+            log("Stopped.")
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()

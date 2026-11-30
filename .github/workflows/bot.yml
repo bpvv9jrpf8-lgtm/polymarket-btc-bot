@@ -1,0 +1,38 @@
+name: btc5m-paper-bot
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"   # a new ~5h50m run every 6 hours
+  workflow_dispatch:         # "Run workflow" button (works from phone)
+
+permissions:
+  contents: write
+
+concurrency:
+  group: btc5m-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Inspect markets
+        run: python btc5m_bot.py inspect
+        continue-on-error: true
+      - name: Paper trade
+        run: python btc5m_bot.py run --minutes ${{ github.event_name == 'workflow_dispatch' && '20' || '335' }}
+      - name: Save data + report
+        if: always()
+        run: |
+          python btc5m_bot.py report > /dev/null || true
+          git config user.name "btc5m-bot"
+          git config user.email "btc5m-bot@users.noreply.github.com"
+          git add -A data REPORT.md || true
+          git commit -m "data $(date -u +%F_%H%M)" || exit 0
+          for i in 1 2 3; do git pull --rebase && git push && break; sleep 5; done
