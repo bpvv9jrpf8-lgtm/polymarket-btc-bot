@@ -522,6 +522,46 @@ def live_buy(lc, slug, side, cost, n):
     return 0.0, None, "no_fill"
 
 
+def live_try(lc, slug, end, side, price, live_open):
+    try:
+        if live_pnl_today(live_open) <= -LIVE["daily_loss_limit"]:
+            log("LIVE daily loss limit reached -- no more live trades today.")
+            return live_open
+        n = LIVE["contracts"]
+        filled, paid, note = live_buy(lc, slug, side, price, n)
+        if filled:
+            live_open.append({"slug": slug, "end": end, "side": side, "n": filled,
+                              "cost": paid, "fee": fee(paid, filled)})
+            log(f"LIVE BUY {side} {filled:g} @ {paid:.2f} ({note})")
+        else:
+            log(f"LIVE order not filled at {price:.2f} (cancelled, no cost)")
+    except Exception as e:
+        log(f"LIVE order error: {type(e).__name__}: {str(e)[:120]}")
+    return live_open
+
+
+def live_settle(client, live_open, now):
+    still = []
+    for p in live_open:
+        if now <= p["end"] + 60:
+            still.append(p)
+            continue
+        up_won, method = resolve_outcome(client, {"slug": p["slug"]})
+        if up_won is None and now < p["end"] + 900:
+            still.append(p)
+            continue
+        won = None if up_won is None else up_won == (p["side"] == "UP")
+        pnl = "" if won is None else round(
+            (p["n"] if won else 0) - p["n"] * p["cost"] - p["fee"], 4)
+        append_csv(LIVE_FILE, [et_date(p["end"]),
+                               datetime.fromtimestamp(p["end"], timezone.utc).isoformat(),
+                               p["slug"], p["side"], p["n"], p["cost"],
+                               round(p["fee"], 4), up_won, pnl], LIVE_HEADER)
+        log(f"LIVE SETTLED {p['side']} @ {p['cost']:.2f} -> "
+            f"{'WIN' if won else 'LOSS' if won is False else '?'} pnl={pnl}")
+    return still
+
+
 # ------------------------------------------------------------------ settlement
 
 TRADE_HEADER = ["window_end_utc", "strategy", "slug", "side", "entry_price",
