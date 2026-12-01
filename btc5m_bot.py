@@ -140,14 +140,31 @@ def find_btc_markets(client):
     return list(found.values())
 
 
-def pick_current(markets, now):
-    live = [(market_end(m), m) for m in markets]
-    live = [(t, m) for t, m in live if t and t > now]
-    if live:
-        t, m = min(live, key=lambda x: x[0])
-        return m["slug"], t
-    if markets:
-        return markets[0]["slug"], (now // WINDOW_SEC + 1) * WINDOW_SEC
+def window_slugs(start_ts):
+    """Polymarket US naming (seen live): event 'btc-updown-5m-2026-11-30-2330z',
+    tradeable market inside it 'cpc-btc-updown-5m-2026-11-30-2330z'."""
+    ev = "btc-updown-5m-" + datetime.fromtimestamp(
+        start_ts, timezone.utc).strftime("%Y-%m-%d-%H%M") + "z"
+    return ev, "cpc-" + ev
+
+
+def pick_current(client, now):
+    """Return (market_slug, window_end) for the 5-min window running now."""
+    start = int(now // WINDOW_SEC * WINDOW_SEC)
+    ev, mk = window_slugs(start)
+    try:
+        client.markets.retrieve_by_slug(mk)
+        return mk, start + WINDOW_SEC
+    except Exception as e:
+        log(f"market {mk} not found directly ({e}); trying event {ev}")
+    try:
+        event = client.events.retrieve_by_slug(ev)
+        for d in walk(event):
+            s = d.get("slug")
+            if isinstance(s, str) and s.startswith("cpc-btc-updown-5m-"):
+                return s, start + WINDOW_SEC
+    except Exception as e:
+        log(f"event {ev} lookup failed: {e}")
     return None, None
 
 
@@ -317,32 +334,21 @@ def record_trade(pos, up_won, method):
 
 
 def cmd_inspect(client):
-    markets = find_btc_markets(client)
-    if not markets:
-        print("No matching markets. Raw search output:")
-        try:
-            print(json.dumps(client.search.query({"query": SEARCH_QUERIES[0]}),
-                             default=str, indent=1)[:4000])
-        except Exception as e:
-            print("search error:", e)
-        try:
-            print(json.dumps(client.markets.list({"limit": 5}), default=str,
-                             indent=1)[:3000])
-        except Exception as e:
-            print("markets.list error:", e)
-        return
     now = time.time()
-    for m in markets[:15]:
-        end = market_end(m)
-        print(f"{m['slug']:<55} {f'{end - now:.0f}s left' if end else 'end ?'}")
-    slug, _ = pick_current(markets, now)
-    print(f"\nCurrent pick: {slug}")
-    print("BBO:", get_bbo(client, slug))
+    slug, end = pick_current(client, now)
+    print(f"Current market: {slug}  ({(end or now) - now:.0f}s left)")
+    if slug:
+        for name, fn in (("bbo", client.markets.bbo), ("book", client.markets.book)):
+            try:
+                print(f"Raw {name}:", json.dumps(fn(slug), default=str)[:1500])
+            except Exception as e:
+                print(f"{name} error:", e)
+    _, prev = window_slugs(int(now // WINDOW_SEC * WINDOW_SEC) - WINDOW_SEC)
     try:
-        print("Raw BBO:", json.dumps(client.markets.bbo(slug), default=str)[:1500])
+        print(f"Settlement {prev}:", json.dumps(client.markets.settlement(prev),
+                                                default=str)[:800])
     except Exception as e:
-        print("bbo error:", e)
-    print("Raw market:", json.dumps(markets[0], default=str)[:2000])
+        print("settlement error:", e)
     print("BTC spot:", btc_spot(), "| candles:", len(btc_candles_1m()))
 
 
@@ -365,11 +371,10 @@ def cmd_run(client, minutes=None):
                 positions = []
             if deadline and now >= deadline:
                 break
-            slug, end = pick_current(find_btc_markets(client), now)
+            slug, end = pick_current(client, now)
             if not slug:
-                log("No BTC 5-min market found; retry in 30s.")
-                slug = None
-                time.sleep(30)
+                log("No BTC 5-min market found; retry in 20s.")
+                time.sleep(20)
                 continue
             late_join = now - (end - WINDOW_SEC) > 15
             btc_start = None if late_join else btc_spot()
