@@ -427,6 +427,129 @@ def fair_entry(hist, now_ts, into, btc_start, bid, ask, P=FAIR):
             return "DOWN", d, p
     return None
 
+# ------------------------------------------------------------------ LIVE trading
+# Real money. OFF unless the repo variable LIVE_TRADING is "on" AND the API
+# key secrets exist. Every order is a LIMIT order with IMMEDIATE_OR_CANCEL at
+# the price we saw, so it can never fill at a worse price -- it fills or dies.
+
+LIVE = {
+    "strategy": "fair_03",      # only this strategy trades for real
+    "contracts": 1,             # size per trade
+    "daily_loss_limit": 10.0,   # stop for the day (US Eastern) after -$10
+}
+LIVE_FILE = os.path.join(DATA_DIR, "live_trades.csv")
+LIVE_HEADER = ["et_date", "window_end_utc", "slug", "side", "contracts",
+               "cost", "fee_est", "up_won", "pnl"]
+
+
+def et_date(ts=None):
+    from datetime import timedelta
+    # US Eastern without extra packages: UTC-5 (close enough for a daily cap)
+    return (datetime.fromtimestamp(ts or time.time(), timezone.utc)
+            - timedelta(hours=5)).strftime("%Y-%m-%d")
+
+
+def live_wanted():
+    return (os.environ.get("LIVE_TRADING", "").strip().lower() == "on"
+            and os.environ.get("POLYMARKET_KEY_ID")
+            and os.environ.get("POLYMARKET_SECRET_KEY"))
+
+
+def live_client():
+    from polymarket_us import PolymarketUS
+    return PolymarketUS(key_id=os.environ["POLYMARKET_KEY_ID"],
+                        secret_key=os.environ["POLYMARKET_SECRET_KEY"])
+
+
+def live_pnl_today(open_positions):
+    """Settled P&L today, minus the full cost of anything still open
+    (worst case), so the daily cap can never be overshot."""
+    total, today = 0.0, et_date()
+    if os.path.exists(LIVE_FILE):
+        with open(LIVE_FILE) as f:
+            for r in csv.DictReader(f):
+                if r["et_date"] == today and r["pnl"] not in ("", None):
+                    total += float(r["pnl"])
+    for p in open_positions:
+        total -= p["cost"] * p["n"] + p["fee"]
+    return total
+
+
+def live_buy(lc, slug, side, cost, n):
+    """Limit IOC buy. Price is always quoted on the Up (YES) side.
+    Returns (filled_qty, cost_per_contract)."""
+    yes_px = cost if side == "UP" else 1 - cost
+    body = {
+        "marketSlug": slug,
+        "type": "ORDER_TYPE_LIMIT",
+        "price": {"value": f"{yes_px:.2f}", "currency": "USD"},
+        "quantity": n,
+        "intent": "ORDER_INTENT_BUY_LONG" if side == "UP" else "ORDER_INTENT_BUY_SHORT",
+        "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+        "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+        "synchronousExecution": True,
+        "maxBlockTime": "3",
+    }
+    resp = lc.orders.create(body)
+    filled, avg = 0.0, None
+    for e in resp.get("executions") or []:
+        o = e.get("order") or {}
+        q, a = num(o.get("cumQuantity")), num(o.get("avgPx"))
+        if q is not None:
+            filled = max(filled, q)
+        if a:
+            avg = a
+    if not filled:
+        return 0.0, None
+    if avg is None:
+        paid = cost
+    elif side == "UP":
+        paid = avg
+    else:  # avgPx may be quoted as YES or NO price; pick the one near our quote
+        paid = avg if abs(avg - cost) <= abs((1 - avg) - cost) else 1 - avg
+    return filled, round(paid, 4)
+
+
+def live_try(lc, slug, end, side, price, live_open):
+    try:
+        if live_pnl_today(live_open) <= -LIVE["daily_loss_limit"]:
+            log("LIVE daily loss limit reached -- no more live trades today.")
+            return live_open
+        n = LIVE["contracts"]
+        filled, paid = live_buy(lc, slug, side, price, n)
+        if filled:
+            live_open.append({"slug": slug, "end": end, "side": side, "n": filled,
+                              "cost": paid, "fee": fee(paid, filled)})
+            log(f"LIVE BUY {side} {filled:g} @ {paid:.2f}")
+        else:
+            log(f"LIVE order not filled at {price:.2f} (cancelled, no cost)")
+    except Exception as e:
+        log(f"LIVE order error: {type(e).__name__}: {str(e)[:120]}")
+    return live_open
+
+
+def live_settle(client, live_open, now):
+    still = []
+    for p in live_open:
+        if now <= p["end"] + 60:
+            still.append(p)
+            continue
+        up_won, method = resolve_outcome(client, {"slug": p["slug"]})
+        if up_won is None and now < p["end"] + 900:
+            still.append(p)
+            continue
+        won = None if up_won is None else up_won == (p["side"] == "UP")
+        pnl = "" if won is None else round(
+            (p["n"] if won else 0) - p["n"] * p["cost"] - p["fee"], 4)
+        append_csv(LIVE_FILE, [et_date(p["end"]),
+                               datetime.fromtimestamp(p["end"], timezone.utc).isoformat(),
+                               p["slug"], p["side"], p["n"], p["cost"],
+                               round(p["fee"], 4), up_won, pnl], LIVE_HEADER)
+        log(f"LIVE SETTLED {p['side']} @ {p['cost']:.2f} -> "
+            f"{'WIN' if won else 'LOSS' if won is False else '?'} pnl={pnl}")
+    return still
+
+
 # ------------------------------------------------------------------ settlement
 
 TRADE_HEADER = ["window_end_utc", "strategy", "slug", "side", "entry_price",
@@ -508,6 +631,18 @@ def cmd_run(client, minutes=None):
     late_join = False
     decided, positions, pending = set(), [], []
     hist, scalp, scalp_done, fair_done = [], None, False, set()
+    lc, live_open = None, []
+    if live_wanted():
+        try:
+            lc = live_client()
+            lc.account.balances()          # auth check (amount never printed)
+            log(f"LIVE trading ON: {LIVE['strategy']}, {LIVE['contracts']} contract(s), "
+                f"daily loss limit ${LIVE['daily_loss_limit']:.0f}")
+        except Exception as e:
+            lc = None
+            log(f"LIVE disabled -- API key problem: {type(e).__name__}")
+    else:
+        log("LIVE trading OFF (paper only).")
 
     while True:
         now = time.time()
@@ -597,6 +732,8 @@ def cmd_run(client, minutes=None):
                         "btc_start": btc_start, "btc_entry": btc})
                     fair_done.add(fname)
                     log(f"PAPER BUY [{fname}] {side} @ {price:.2f} (model {p:.2f})")
+                    if lc and fname == LIVE["strategy"]:
+                        live_open = live_try(lc, slug, end, side, price, live_open)
             if scalp is not None:
                 ex = scalp_exit(scalp, into, bid, ask)
                 if ex:
@@ -610,6 +747,8 @@ def cmd_run(client, minutes=None):
                         "", pnl > 0, pnl, f"sold_{why}@{px:.2f}"], TRADE_HEADER)
                     log(f"PAPER SELL [scalp] {scalp['side']} @ {px:.2f} ({why}) pnl={pnl}")
                     scalp, scalp_done = None, True
+
+        live_open = live_settle(client, live_open, now)
 
         for p in pending[:]:
             if now > p["end"] + 60:
@@ -630,6 +769,10 @@ def cmd_run(client, minutes=None):
                 if method != "unknown" or time.time() > stop - 15:
                     record_trade(p, up_won, method)
                     pending.remove(p)
+    stop = time.time() + 240
+    while live_open and time.time() < stop:
+        time.sleep(15)
+        live_open = live_settle(client, live_open, time.time())
     log("Run finished.")
 
 
@@ -669,6 +812,19 @@ def cmd_report():
                   "beats its break-even AND it has 200+ trades. Fewer trades = luck. "
                   "Scalp: judge by $ per trade (it sells early, so break-even does not apply).",
                   "", "See [BACKTEST.md](BACKTEST.md) for the replay test and scalp settings."]
+    if os.path.exists(LIVE_FILE):
+        with open(LIVE_FILE) as f:
+            lv = [r for r in csv.DictReader(f) if r["pnl"] not in ("", None)]
+        if lv:
+            tot = sum(float(r["pnl"]) for r in lv)
+            w = sum(float(r["pnl"]) > 0 for r in lv)
+            days = {}
+            for r in lv:
+                days[r["et_date"]] = days.get(r["et_date"], 0) + float(r["pnl"])
+            lines += ["", "## LIVE (real money)", "",
+                      f"Trades: {len(lv)} | Win rate: {w / len(lv):.0%} | "
+                      f"Total P&L: ${tot:+.2f}", "", "| Day (ET) | P&L |", "|---|---|"]
+            lines += [f"| {d} | {v:+.2f} |" for d, v in sorted(days.items())]
     text = "\n".join(lines) + "\n"
     with open(REPORT_FILE, "w") as f:
         f.write(text)

@@ -29,7 +29,11 @@ jobs:
       - name: Inspect markets
         run: python btc5m_bot.py inspect
         continue-on-error: true
-      - name: Paper trade
+      - name: Paper trade (+ live if switched on)
+        env:
+          LIVE_TRADING: ${{ vars.LIVE_TRADING }}
+          POLYMARKET_KEY_ID: ${{ secrets.POLYMARKET_KEY_ID }}
+          POLYMARKET_SECRET_KEY: ${{ secrets.POLYMARKET_SECRET_KEY }}
         run: python btc5m_bot.py run --minutes ${{ inputs.minutes || '335' }}
       - name: Save data + report
         if: always()
