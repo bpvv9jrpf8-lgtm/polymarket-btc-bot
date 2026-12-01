@@ -475,16 +475,13 @@ def live_pnl_today(open_positions):
     return total
 
 
-def live_buy(lc, slug, side, cost, n):
-    """Limit IOC buy. Price is always quoted on the Up (YES) side.
-    Returns (filled_qty, cost_per_contract)."""
-    yes_px = cost if side == "UP" else 1 - cost
+def _ioc(lc, slug, intent, px, n):
     body = {
         "marketSlug": slug,
         "type": "ORDER_TYPE_LIMIT",
-        "price": {"value": f"{yes_px:.2f}", "currency": "USD"},
+        "price": {"value": f"{px:.2f}", "currency": "USD"},
         "quantity": n,
-        "intent": "ORDER_INTENT_BUY_LONG" if side == "UP" else "ORDER_INTENT_BUY_SHORT",
+        "intent": intent,
         "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
         "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
         "synchronousExecution": True,
@@ -499,55 +496,30 @@ def live_buy(lc, slug, side, cost, n):
             filled = max(filled, q)
         if a:
             avg = a
-    if not filled:
-        return 0.0, None
-    if avg is None:
-        paid = cost
-    elif side == "UP":
-        paid = avg
-    else:  # avgPx may be quoted as YES or NO price; pick the one near our quote
-        paid = avg if abs(avg - cost) <= abs((1 - avg) - cost) else 1 - avg
-    return filled, round(paid, 4)
+    return filled, avg
 
 
-def live_try(lc, slug, end, side, price, live_open):
-    try:
-        if live_pnl_today(live_open) <= -LIVE["daily_loss_limit"]:
-            log("LIVE daily loss limit reached -- no more live trades today.")
-            return live_open
-        n = LIVE["contracts"]
-        filled, paid = live_buy(lc, slug, side, price, n)
+def live_buy(lc, slug, side, cost, n):
+    """Limit IOC buy at the price we saw -- fills at that price or better, or
+    is cancelled. Returns (filled_qty, cost_per_contract, note).
+
+    DOWN: the docs do not say whether a BUY_SHORT price is quoted on the YES
+    side or the NO side. We try the YES-side quote first, then the NO-side
+    quote. Whichever reading is wrong simply cannot fill (its limit is on the
+    far side of the book), so neither attempt can ever overpay."""
+    if side == "UP":
+        filled, avg = _ioc(lc, slug, "ORDER_INTENT_BUY_LONG", cost, n)
+        return filled, (avg or cost) if filled else None, "long"
+    attempts = (("yes_quote", 1 - cost), ("no_quote", cost))
+    for note, px in attempts:
+        filled, avg = _ioc(lc, slug, "ORDER_INTENT_BUY_SHORT", px, n)
         if filled:
-            live_open.append({"slug": slug, "end": end, "side": side, "n": filled,
-                              "cost": paid, "fee": fee(paid, filled)})
-            log(f"LIVE BUY {side} {filled:g} @ {paid:.2f}")
-        else:
-            log(f"LIVE order not filled at {price:.2f} (cancelled, no cost)")
-    except Exception as e:
-        log(f"LIVE order error: {type(e).__name__}: {str(e)[:120]}")
-    return live_open
-
-
-def live_settle(client, live_open, now):
-    still = []
-    for p in live_open:
-        if now <= p["end"] + 60:
-            still.append(p)
-            continue
-        up_won, method = resolve_outcome(client, {"slug": p["slug"]})
-        if up_won is None and now < p["end"] + 900:
-            still.append(p)
-            continue
-        won = None if up_won is None else up_won == (p["side"] == "UP")
-        pnl = "" if won is None else round(
-            (p["n"] if won else 0) - p["n"] * p["cost"] - p["fee"], 4)
-        append_csv(LIVE_FILE, [et_date(p["end"]),
-                               datetime.fromtimestamp(p["end"], timezone.utc).isoformat(),
-                               p["slug"], p["side"], p["n"], p["cost"],
-                               round(p["fee"], 4), up_won, pnl], LIVE_HEADER)
-        log(f"LIVE SETTLED {p['side']} @ {p['cost']:.2f} -> "
-            f"{'WIN' if won else 'LOSS' if won is False else '?'} pnl={pnl}")
-    return still
+            if avg is None:
+                paid = cost
+            else:  # avgPx may be quoted either way; take the one near our cost
+                paid = avg if abs(avg - cost) <= abs((1 - avg) - cost) else 1 - avg
+            return filled, round(paid, 4), note
+    return 0.0, None, "no_fill"
 
 
 # ------------------------------------------------------------------ settlement
