@@ -367,6 +367,66 @@ def scalp_exit(pos, into, bid, ask, P=SCALP):
 def scalp_pnl(entry, exit_px, n):
     return n * (exit_px - entry) - fee(entry, n) - fee(exit_px, n)
 
+
+# ------------------------------------------------------------------ fair value
+# Professional approach: estimate the TRUE chance that BTC finishes above the
+# window's start price, from (a) how far it is now, (b) time left and
+# (c) how much BTC has been moving lately. Buy only when the market price is
+# cheaper than that chance by more than `edge` (after fees). Hold to the end.
+
+FAIR = {"start": 60, "stop": 270, "edge": 0.03, "vol_window": 600,
+        "min_px": 0.05, "max_px": 0.95}
+# Run two settings side by side so live paper data shows which holds up.
+FAIR_VARIANTS = {"fair_03": dict(FAIR, edge=0.03), "fair_10": dict(FAIR, edge=0.10)}
+
+
+def norm_cdf(x):
+    import math
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def vol_per_sec(hist, now_ts, window):
+    """Std-dev of log BTC returns per second over the recent window."""
+    import math
+    pts = [(t, p) for t, p in hist if t >= now_ts - window]
+    if len(pts) < 30:
+        return None
+    var = dt_sum = 0.0
+    for (t0, p0), (t1, p1) in zip(pts, pts[1:]):
+        dt = t1 - t0
+        if dt <= 0 or p0 <= 0:
+            continue
+        r = math.log(p1 / p0)
+        var += r * r
+        dt_sum += dt
+    return math.sqrt(var / dt_sum) if dt_sum else None
+
+
+def fair_up_prob(btc_start, btc, into, sigma):
+    import math
+    left = max(WINDOW_SEC - into, 1)
+    if not (btc_start and btc and sigma):
+        return None
+    d = math.log(btc / btc_start)
+    return norm_cdf(d / (sigma * math.sqrt(left)))
+
+
+def fair_entry(hist, now_ts, into, btc_start, bid, ask, P=FAIR):
+    if not (P["start"] <= into <= P["stop"]) or not hist:
+        return None
+    sigma = vol_per_sec(hist, now_ts, P["vol_window"])
+    p = fair_up_prob(btc_start, hist[-1][1], into, sigma)
+    if p is None:
+        return None
+    if ask is not None and P["min_px"] <= ask <= P["max_px"]:
+        if p - ask - fee(ask, 1) >= P["edge"]:
+            return "UP", ask, p
+    if bid is not None:
+        d = round(1 - bid, 4)
+        if P["min_px"] <= d <= P["max_px"] and (1 - p) - d - fee(d, 1) >= P["edge"]:
+            return "DOWN", d, p
+    return None
+
 # ------------------------------------------------------------------ settlement
 
 TRADE_HEADER = ["window_end_utc", "strategy", "slug", "side", "entry_price",
@@ -443,11 +503,11 @@ def cmd_inspect(client):
 
 def cmd_run(client, minutes=None):
     deadline = time.time() + minutes * 60 if minutes else None
-    log(f"Paper trading started ({len(STRATEGIES)} strategies) -- NO real orders.")
+    log(f"Paper trading started ({len(STRATEGIES) + 1 + len(FAIR_VARIANTS)} strategies) -- NO real orders.")
     slug = end = btc_start = None
     late_join = False
     decided, positions, pending = set(), [], []
-    hist, scalp, scalp_done = [], None, False
+    hist, scalp, scalp_done, fair_done = [], None, False, set()
 
     while True:
         now = time.time()
@@ -473,7 +533,7 @@ def cmd_run(client, minutes=None):
             btc_start = None if late_join else btc_spot()
             decided = set()
             cache = {}
-            scalp_done = False
+            scalp_done, fair_done = False, set()
             log(f"Window {slug} ends in {end - now:.0f}s"
                 f"{' (joined late, watching only)' if late_join else ''}")
 
@@ -524,7 +584,20 @@ def cmd_run(client, minutes=None):
                              "fee": fee(price, CONTRACTS), "seconds_in": round(into),
                              "btc_start": btc_start, "btc_entry": btc}
                     log(f"PAPER BUY [scalp] {side} {CONTRACTS} @ {price:.2f}")
-            elif scalp is not None:
+            for fname, FP in FAIR_VARIANTS.items():
+                if fname in fair_done or not btc_start:
+                    continue
+                fs = fair_entry(hist, now, into, btc_start, bid, ask, FP)
+                if fs:
+                    side, price, p = fs
+                    positions.append({
+                        "strategy": fname, "slug": slug, "end": end,
+                        "side": side, "price": price, "n": CONTRACTS,
+                        "fee": fee(price, CONTRACTS), "seconds_in": round(into),
+                        "btc_start": btc_start, "btc_entry": btc})
+                    fair_done.add(fname)
+                    log(f"PAPER BUY [{fname}] {side} @ {price:.2f} (model {p:.2f})")
+            if scalp is not None:
                 ex = scalp_exit(scalp, into, bid, ask)
                 if ex:
                     px, why = ex

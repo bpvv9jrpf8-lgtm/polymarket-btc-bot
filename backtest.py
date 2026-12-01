@@ -122,6 +122,24 @@ def run_scalp(windows, hist, P):
     return trades
 
 
+def run_fair(windows, hist, P):
+    trades = []
+    keys = [x[0] for x in hist]
+    for w in windows:
+        start = next((t["btc"] for t in w["ticks"] if t["btc"]), None)
+        for t in w["ticks"]:
+            h = hist[bisect.bisect_right(keys, t["ts"] - 700):
+                     bisect.bisect_right(keys, t["ts"])]
+            fs = b.fair_entry(h, t["ts"], t["into"], start, t["bid"], t["ask"], P)
+            if fs:
+                side, px, _ = fs
+                won = w["up_won"] == (side == "UP")
+                pnl = (b.CONTRACTS if won else 0) - b.CONTRACTS * px - b.fee(px, b.CONTRACTS)
+                trades.append({"won": won, "pnl": pnl, "price": px})
+                break
+    return trades
+
+
 def summary(trades):
     n = len(trades)
     if not n:
@@ -156,6 +174,15 @@ def main():
             continue        # needs exchange candles; tested live only
         L.append(row(s["name"], summary(run_hold(windows, s))))
     L.append(row("scalp (default settings)", summary(run_scalp(windows, hist, b.SCALP))))
+    L.append(row("fair_value (default)", summary(run_fair(windows, hist, b.FAIR))))
+    L += ["", "## Fair value: required edge, first half vs second half", "",
+          "| Edge | Start s | Train trades | Train win % | Train $/trade | "
+          "Test trades | Test win % | Test $/trade |", "|---|---|---|---|---|---|---|---|"]
+    for edge, st in itertools.product([0.0, 0.03, 0.06, 0.10, 0.15], [30, 60, 120]):
+        P = dict(b.FAIR, edge=edge, start=st)
+        tr, te = summary(run_fair(train, hist, P)), summary(run_fair(test, hist, P))
+        L.append(f"| {edge:.2f} | {st} | {tr['n']} | {tr['win']:.0%} | {tr['per']:+.3f} | "
+                 f"{te['n']} | {te['win']:.0%} | {te['per']:+.3f} |")
 
     # --- scalp settings search on TRAIN, checked on TEST
     grid = {"tp": [0.04, 0.06, 0.08, 0.12], "sl": [0.03, 0.05, 0.08, 0.15],
