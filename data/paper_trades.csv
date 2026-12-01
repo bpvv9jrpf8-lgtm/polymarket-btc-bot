@@ -21,3 +21,7 @@ window_end_utc,strategy,slug,side,entry_price,contracts,fee,seconds_in,btc_start
 2026-12-01T05:35:00+00:00,late_favorite,cpc-btc-updown-5m-2026-12-01-0530z,DOWN,0.84,10,0.028,241,60438.345,60425.525,60432.495,False,True,1.572,settlementPx
 2026-12-01T06:00:00+00:00,late_favorite,cpc-btc-updown-5m-2026-12-01-0555z,DOWN,0.89,10,0.0204,240,60407.685,60365.225,60358.715,False,True,1.0796,settlementPx
 2026-12-01T06:05:00+00:00,late_favorite,cpc-btc-updown-5m-2026-12-01-0600z,DOWN,0.86,10,0.0251,244,60358.715,60345.495,60334.615,False,True,1.3749,settlementPx
+2026-12-01T21:05:00+00:00,fair_03,cpc-btc-updown-5m-2026-12-01-2100z,DOWN,0.72,10,0.042,91,60385.285,60327.68,60384.785,False,True,2.758,settlementPx
+2026-12-01T21:05:00+00:00,fair_10,cpc-btc-updown-5m-2026-12-01-2100z,DOWN,0.58,10,0.0508,153,60385.285,60312.68,60384.785,False,True,4.1492,settlementPx
+2026-12-01T21:10:00+00:00,fair_03,cpc-btc-updown-5m-2026-12-01-2105z,UP,0.08,10,0.0153,62,60384.785,60336.585,60177.355,False,False,-0.8153,settlementPx
+2026-12-01T21:10:00+00:00,fair_10,cpc-btc-updown-5m-2026-12-01-2105z,UP,0.08,10,0.0153,62,60384.785,60336.585,60177.355,False,False,-0.8153,settlementPx
