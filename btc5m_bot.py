@@ -311,6 +311,13 @@ def resolve_outcome(client, pos):
         s = None
     if s is not None and 0 <= s <= 1:
         return s >= 0.5, "settlement"
+    try:  # bbo carries settlementPx (long side) once the market settles
+        sp = num((client.markets.bbo(pos["slug"]).get("marketData") or {})
+                 .get("settlementPx"))
+    except Exception:
+        sp = None
+    if sp is not None and 0 <= sp <= 1:
+        return sp >= 0.5, "settlementPx"
     if pos.get("btc_end") and pos.get("btc_start"):
         return pos["btc_end"] > pos["btc_start"], "approx_btc"
     return None, "unknown"
@@ -430,7 +437,7 @@ def cmd_run(client, minutes=None):
                     log(f"PAPER BUY [{s['name']}] {side} {CONTRACTS} @ {price:.2f}")
 
         for p in pending[:]:
-            if now > p["end"] + 20:
+            if now > p["end"] + 60:
                 up_won, method = resolve_outcome(client, p)
                 if method != "unknown" or now > p["end"] + 600:
                     record_trade(p, up_won, method)
@@ -439,7 +446,7 @@ def cmd_run(client, minutes=None):
         time.sleep(POLL_SEC)
 
     # Finish settling before exit (max ~3 minutes).
-    stop = time.time() + 180
+    stop = time.time() + 240
     while pending and time.time() < stop:
         time.sleep(15)
         for p in pending[:]:
