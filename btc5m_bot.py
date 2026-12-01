@@ -297,6 +297,76 @@ STRATEGIES = [
 ]
 DECIDE_GRACE_SEC = 30   # a strategy gets this long after at_sec to act
 
+# ------------------------------------------------------------------ scalping
+# Buy when the last few 1-minute candles (built from our own 5-second BTC
+# samples) all point the same way AND BTC is still pushing that way, then
+# SELL before the window ends: take profit, stop loss, or time stop.
+# Buying pays the ask; selling receives the bid; a taker fee is paid both ways.
+
+SCALP = {
+    "start": 60,        # earliest entry (seconds into window)
+    "last_entry": 210,  # latest entry
+    "exit_by": 255,     # time stop: sell no matter what
+    "tp": 0.06,         # take profit: +6 cents
+    "sl": 0.04,         # stop loss: -4 cents
+    "candles": 3,       # last N closed 1-min candles must agree
+    "lookback": 30,     # ...and BTC moved this many seconds ago -> now
+    "min_move": 0.02,   # ...by at least this % in the same direction
+    "min_px": 0.30,     # only buy between 30c
+    "max_px": 0.70,     # ...and 70c (room to move both ways)
+}
+
+
+def candle_dir(hist, now_ts, n):
+    """+1 if the last n closed 1-min candles are all green, -1 if all red."""
+    cur = int(now_ts // 60) * 60
+    dirs = []
+    for k in range(n, 0, -1):
+        b0 = cur - 60 * k
+        pts = [p for t, p in hist if b0 <= t < b0 + 60]
+        if len(pts) < 3:
+            return 0
+        dirs.append((pts[-1] > pts[0]) - (pts[-1] < pts[0]))
+    if all(d == 1 for d in dirs):
+        return 1
+    if all(d == -1 for d in dirs):
+        return -1
+    return 0
+
+
+def scalp_entry(hist, now_ts, into, bid, ask, P=SCALP):
+    if not (P["start"] <= into <= P["last_entry"]) or bid is None or ask is None:
+        return None
+    d = candle_dir(hist, now_ts, P["candles"])
+    past = [p for t, p in hist if t <= now_ts - P["lookback"]]
+    if d == 0 or not past or not hist:
+        return None
+    mv = (hist[-1][1] - past[-1]) / past[-1] * 100
+    if d == 1 and mv >= P["min_move"] and P["min_px"] <= ask <= P["max_px"]:
+        return "UP", ask
+    down = round(1 - bid, 4)
+    if d == -1 and mv <= -P["min_move"] and P["min_px"] <= down <= P["max_px"]:
+        return "DOWN", down
+    return None
+
+
+def scalp_exit(pos, into, bid, ask, P=SCALP):
+    """Return (sell_price, reason) or None to keep holding."""
+    px = bid if pos["side"] == "UP" else (None if ask is None else round(1 - ask, 4))
+    if px is None:
+        return None          # nobody to sell to right now
+    if px >= pos["price"] + P["tp"] - 1e-9:
+        return px, "tp"
+    if px <= pos["price"] - P["sl"] + 1e-9:
+        return px, "sl"
+    if into >= P["exit_by"]:
+        return px, "time"
+    return None
+
+
+def scalp_pnl(entry, exit_px, n):
+    return n * (exit_px - entry) - fee(entry, n) - fee(exit_px, n)
+
 # ------------------------------------------------------------------ settlement
 
 TRADE_HEADER = ["window_end_utc", "strategy", "slug", "side", "entry_price",
@@ -377,11 +447,15 @@ def cmd_run(client, minutes=None):
     slug = end = btc_start = None
     late_join = False
     decided, positions, pending = set(), [], []
+    hist, scalp, scalp_done = [], None, False
 
     while True:
         now = time.time()
 
         if slug is None or now >= end:
+            if scalp:            # never got out: held to settlement
+                positions.append(scalp)
+                scalp = None
             if positions:
                 btc_end = btc_spot()
                 for p in positions:
@@ -399,6 +473,7 @@ def cmd_run(client, minutes=None):
             btc_start = None if late_join else btc_spot()
             decided = set()
             cache = {}
+            scalp_done = False
             log(f"Window {slug} ends in {end - now:.0f}s"
                 f"{' (joined late, watching only)' if late_join else ''}")
 
@@ -436,6 +511,33 @@ def cmd_run(client, minutes=None):
                     decided.add(s["name"])
                     log(f"PAPER BUY [{s['name']}] {side} {CONTRACTS} @ {price:.2f}")
 
+        if btc:
+            hist.append((now, btc))
+            hist[:] = [h for h in hist if h[0] > now - 600]
+        if not late_join and btc:
+            if scalp is None and not scalp_done:
+                sig = scalp_entry(hist, now, into, bid, ask)
+                if sig:
+                    side, price = sig
+                    scalp = {"strategy": "scalp", "slug": slug, "end": end,
+                             "side": side, "price": price, "n": CONTRACTS,
+                             "fee": fee(price, CONTRACTS), "seconds_in": round(into),
+                             "btc_start": btc_start, "btc_entry": btc}
+                    log(f"PAPER BUY [scalp] {side} {CONTRACTS} @ {price:.2f}")
+            elif scalp is not None:
+                ex = scalp_exit(scalp, into, bid, ask)
+                if ex:
+                    px, why = ex
+                    pnl = round(scalp_pnl(scalp["price"], px, scalp["n"]), 4)
+                    append_csv(TRADES_FILE, [
+                        datetime.fromtimestamp(end, timezone.utc).isoformat(),
+                        "scalp", slug, scalp["side"], scalp["price"], scalp["n"],
+                        round(fee(scalp["price"], scalp["n"]) + fee(px, scalp["n"]), 4),
+                        scalp["seconds_in"], btc_start, scalp["btc_entry"], btc,
+                        "", pnl > 0, pnl, f"sold_{why}@{px:.2f}"], TRADE_HEADER)
+                    log(f"PAPER SELL [scalp] {scalp['side']} @ {px:.2f} ({why}) pnl={pnl}")
+                    scalp, scalp_done = None, True
+
         for p in pending[:]:
             if now > p["end"] + 60:
                 up_won, method = resolve_outcome(client, p)
@@ -469,8 +571,8 @@ def cmd_report():
     if not rows:
         lines.append("No settled trades yet.")
     else:
-        lines += ["| Strategy | Trades | Win rate | Break-even | P&L ($) | Return | Worst losing streak |",
-                  "|---|---|---|---|---|---|---|"]
+        lines += ["| Strategy | Trades | Win rate | Break-even | P&L ($) | $ per trade | Avg win / loss | Worst losing streak |",
+                  "|---|---|---|---|---|---|---|---|"]
         names = sorted({r["strategy"] for r in rows})
         for name in names + ["ALL"]:
             rs = rows if name == "ALL" else [r for r in rows if r["strategy"] == name]
@@ -483,10 +585,17 @@ def cmd_report():
             for r in rs:
                 cur = cur + 1 if r["won"] == "False" else 0
                 streak = max(streak, cur)
-            lines.append(f"| {name} | {n} | {wins / n:.1%} | {be:.1%} | "
-                         f"{pnl:+.2f} | {pnl / cost:+.1%} | {streak} |")
+            w = [float(r["pnl"]) for r in rs if float(r["pnl"]) > 0]
+            l = [float(r["pnl"]) for r in rs if float(r["pnl"]) <= 0]
+            aw = sum(w) / len(w) if w else 0
+            al = sum(l) / len(l) if l else 0
+            be_txt = "n/a" if name in ("scalp", "ALL") else f"{be:.1%}"
+            lines.append(f"| {name} | {n} | {wins / n:.1%} | {be_txt} | "
+                         f"{pnl:+.2f} | {pnl / n:+.3f} | {aw:+.2f} / {al:+.2f} | {streak} |")
         lines += ["", "**How to read:** a strategy is only interesting if its win rate "
-                  "beats its break-even AND it has 200+ trades. Fewer trades = luck."]
+                  "beats its break-even AND it has 200+ trades. Fewer trades = luck. "
+                  "Scalp: judge by $ per trade (it sells early, so break-even does not apply).",
+                  "", "See [BACKTEST.md](BACKTEST.md) for the replay test and scalp settings."]
     text = "\n".join(lines) + "\n"
     with open(REPORT_FILE, "w") as f:
         f.write(text)
