@@ -338,11 +338,23 @@ def cmd_inspect(client):
     slug, end = pick_current(client, now)
     print(f"Current market: {slug}  ({(end or now) - now:.0f}s left)")
     if slug:
-        for name, fn in (("bbo", client.markets.bbo), ("book", client.markets.book)):
-            try:
-                print(f"Raw {name}:", json.dumps(fn(slug), default=str)[:1500])
-            except Exception as e:
-                print(f"{name} error:", e)
+        cands = [slug, slug.replace("cpc-", "", 1)]
+        try:
+            m = client.markets.retrieve_by_slug(slug)
+            print("Raw market:", json.dumps(m, default=str)[:3000])
+            for d in walk(m):
+                for k in ("id", "ticker", "symbol", "marketSlug", "instrumentId"):
+                    v = d.get(k)
+                    if isinstance(v, (str, int)) and str(v) not in cands:
+                        cands.append(str(v))
+        except Exception as e:
+            print("retrieve error:", e)
+        for c in cands[:8]:
+            for name, fn in (("bbo", client.markets.bbo), ("book", client.markets.book)):
+                try:
+                    print(f"OK {name}({c}):", json.dumps(fn(c), default=str)[:800])
+                except Exception as e:
+                    print(f"{name}({c}) error:", e)
     _, prev = window_slugs(int(now // WINDOW_SEC * WINDOW_SEC) - WINDOW_SEC)
     try:
         print(f"Settlement {prev}:", json.dumps(client.markets.settlement(prev),
