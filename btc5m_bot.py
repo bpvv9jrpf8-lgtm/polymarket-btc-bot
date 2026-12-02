@@ -377,7 +377,9 @@ def scalp_pnl(entry, exit_px, n):
 FAIR = {"start": 60, "stop": 270, "edge": 0.03, "vol_window": 600,
         "min_px": 0.05, "max_px": 0.95}
 # Run two settings side by side so live paper data shows which holds up.
-FAIR_VARIANTS = {"fair_03": dict(FAIR, edge=0.03), "fair_10": dict(FAIR, edge=0.10)}
+FAIR_VARIANTS = {"fair_03": dict(FAIR, edge=0.03), "fair_10": dict(FAIR, edge=0.10),
+                 # Dec 2 idea from data: model signal only on the favourite side
+                 "fair_fav": dict(FAIR, edge=0.03, min_px=0.50)}
 
 
 def norm_cdf(x):
