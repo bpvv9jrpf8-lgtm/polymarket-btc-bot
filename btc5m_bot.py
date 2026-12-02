@@ -503,22 +503,19 @@ def live_buy(lc, slug, side, cost, n):
     """Limit IOC buy at the price we saw -- fills at that price or better, or
     is cancelled. Returns (filled_qty, cost_per_contract, note).
 
-    DOWN: the docs do not say whether a BUY_SHORT price is quoted on the YES
-    side or the NO side. We try the YES-side quote first, then the NO-side
-    quote. Whichever reading is wrong simply cannot fill (its limit is on the
-    far side of the book), so neither attempt can ever overpay."""
+    Live fills on Dec 1 showed BUY_SHORT prices are quoted on the YES side:
+    BUY_SHORT at YES price p == sell Yes at >= p == pay at most (1 - p) for
+    Down. So for Down we send p = 1 - cost, which caps what we pay at `cost`."""
     if side == "UP":
         filled, avg = _ioc(lc, slug, "ORDER_INTENT_BUY_LONG", cost, n)
         return filled, (avg or cost) if filled else None, "long"
-    attempts = (("yes_quote", 1 - cost), ("no_quote", cost))
-    for note, px in attempts:
-        filled, avg = _ioc(lc, slug, "ORDER_INTENT_BUY_SHORT", px, n)
-        if filled:
-            if avg is None:
-                paid = cost
-            else:  # avgPx may be quoted either way; take the one near our cost
-                paid = avg if abs(avg - cost) <= abs((1 - avg) - cost) else 1 - avg
-            return filled, round(paid, 4), note
+    filled, avg = _ioc(lc, slug, "ORDER_INTENT_BUY_SHORT", 1 - cost, n)
+    if filled:
+        if avg is None:
+            paid = cost
+        else:  # avgPx may be quoted either way; take the one near our cost
+            paid = avg if abs(avg - cost) <= abs((1 - avg) - cost) else 1 - avg
+        return filled, round(paid, 4), "short"
     return 0.0, None, "no_fill"
 
 
