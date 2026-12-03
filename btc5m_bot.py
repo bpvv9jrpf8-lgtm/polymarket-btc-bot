@@ -14,6 +14,7 @@ Commands:
 """
 
 import csv
+import random
 import json
 import os
 import re
@@ -380,6 +381,79 @@ def scalp_pnl(entry, exit_px, n):
     return n * (exit_px - entry) - fee(entry, n) - fee(exit_px, n)
 
 
+# ------------------------------------------------------------------ borrowed ideas
+# maker_fav   (scienceguy/kalshi_deepbot): rest a BUY limit on the favourite side
+#             at 82-93c and wait; filled only if a seller comes down to us.
+#             Makers pay no taker fee. Fill = the market later trades/asks at
+#             or below our price (so adverse moves are what fill us -- realistic).
+# pct_scalp   (james-see/polymarket-scalping-bot): buy the favourite at 40-70c,
+#             take profit at +20% of entry, stop at -10%, time stop.
+# control_random (yyardi/Meridian's no-edge control): random side at a random
+#             time. Any strategy that cannot beat this has no real skill.
+
+MAKER_FAV = {"post_from": 0.5 * WINDOW_SEC, "lo": 0.82, "hi": 0.93,
+             "cancel_before": 30 * SCALE}
+PCT_SCALP = {"start": 60 * SCALE, "last_entry": 180 * SCALE, "exit_by": 255 * SCALE,
+             "lo": 0.40, "hi": 0.70, "tp_pct": 0.20, "sl_pct": 0.10}
+
+
+def new_extras(window_start):
+    rnd = random.Random(int(window_start) * 7 + len(HORIZON))
+    return {"maker": None, "maker_done": False, "ps": None, "ps_done": False,
+            "ctl_at": rnd.uniform(0.2, 0.9) * WINDOW_SEC,
+            "ctl_side": rnd.choice(["UP", "DOWN"]), "ctl_done": False}
+
+
+def extras_tick(x, into, bid, ask):
+    """Advance the borrowed strategies one tick. Returns events:
+    ("open", name, side, price, fee)                       -> hold to settlement
+    ("closed", name, side, entry, exit_px, why, pnl, fees)  -> sold early"""
+    ev = []
+    if bid is None or ask is None:
+        return ev
+    down_cost = round(1 - bid, 4)
+    # maker_fav
+    M = MAKER_FAV
+    if not x["maker_done"]:
+        if x["maker"] is None and M["post_from"] <= into < WINDOW_SEC - M["cancel_before"]:
+            if M["lo"] <= bid <= M["hi"]:
+                x["maker"] = {"side": "UP", "price": bid}
+            elif M["lo"] <= round(1 - ask, 4) <= M["hi"]:
+                x["maker"] = {"side": "DOWN", "price": round(1 - ask, 4)}
+        elif x["maker"] is not None:
+            m = x["maker"]
+            hit = ask <= m["price"] if m["side"] == "UP" else down_cost <= m["price"]
+            if hit:
+                ev.append(("open", "maker_fav", m["side"], m["price"], 0.0))
+                x["maker_done"] = True
+            elif into >= WINDOW_SEC - M["cancel_before"]:
+                x["maker_done"] = True            # cancelled, never filled
+    # pct_scalp
+    P = PCT_SCALP
+    if x["ps"] is None and not x["ps_done"] and P["start"] <= into <= P["last_entry"]:
+        side, cost = ("UP", ask) if (bid + ask) / 2 >= 0.5 else ("DOWN", down_cost)
+        if P["lo"] <= cost <= P["hi"]:
+            x["ps"] = {"side": side, "price": cost}
+    elif x["ps"] is not None:
+        ps = x["ps"]
+        px = bid if ps["side"] == "UP" else round(1 - ask, 4)
+        why = ("tp" if px >= ps["price"] * (1 + P["tp_pct"]) else
+               "sl" if px <= ps["price"] * (1 - P["sl_pct"]) else
+               "time" if into >= P["exit_by"] else None)
+        if why:
+            pnl = round(scalp_pnl(ps["price"], px, CONTRACTS), 4)
+            fees = round(fee(ps["price"], CONTRACTS) + fee(px, CONTRACTS), 4)
+            ev.append(("closed", "pct_scalp", ps["side"], ps["price"], px, why, pnl, fees))
+            x["ps"], x["ps_done"] = None, True
+    # control_random
+    if not x["ctl_done"] and into >= x["ctl_at"]:
+        cost = ask if x["ctl_side"] == "UP" else down_cost
+        if 0.02 <= cost <= 0.98:
+            ev.append(("open", "control_random", x["ctl_side"], cost, fee(cost, CONTRACTS)))
+        x["ctl_done"] = True
+    return ev
+
+
 # ------------------------------------------------------------------ fair value
 # Professional approach: estimate the TRUE chance that BTC finishes above the
 # window's start price, from (a) how far it is now, (b) time left and
@@ -656,11 +730,12 @@ def cmd_inspect(client):
 
 def cmd_run(client, minutes=None):
     deadline = time.time() + minutes * 60 if minutes else None
-    log(f"Paper trading started ({len(STRATEGIES) + 1 + len(FAIR_VARIANTS)} strategies) -- NO real orders.")
+    log(f"Paper trading started ({len(STRATEGIES) + 4 + len(FAIR_VARIANTS)} strategies, {HORIZON}) -- NO real orders.")
     slug = end = btc_start = None
     late_join = False
     decided, positions, pending = set(), [], []
     hist, scalp, scalp_done, fair_done = [], None, False, set()
+    xs = new_extras(0)
     lc, live_open = None, []
     if live_wanted() and HORIZON == "5m":
         try:
@@ -681,6 +756,11 @@ def cmd_run(client, minutes=None):
             if scalp:            # never got out: held to settlement
                 positions.append(scalp)
                 scalp = None
+            if xs.get("ps") and slug:   # pct_scalp never got out: settles
+                positions.append({"strategy": "pct_scalp", "slug": slug, "end": end,
+                                  "side": xs["ps"]["side"], "price": xs["ps"]["price"],
+                                  "n": CONTRACTS, "fee": fee(xs["ps"]["price"], CONTRACTS),
+                                  "seconds_in": 0, "btc_start": btc_start, "btc_entry": None})
             if positions:
                 btc_end = btc_spot()
                 for p in positions:
@@ -699,6 +779,7 @@ def cmd_run(client, minutes=None):
             decided = set()
             cache = {}
             scalp_done, fair_done = False, set()
+            xs = new_extras(end - WINDOW_SEC)
             log(f"Window {slug} ends in {end - now:.0f}s"
                 f"{' (joined late, watching only)' if late_join else ''}")
 
@@ -778,6 +859,23 @@ def cmd_run(client, minutes=None):
                     log(f"PAPER SELL [scalp] {scalp['side']} @ {px:.2f} ({why}) pnl={pnl}")
                     scalp, scalp_done = None, True
 
+        if not late_join:
+            for e in extras_tick(xs, into, bid, ask):
+                if e[0] == "open":
+                    _, name, side, price, f = e
+                    positions.append({"strategy": name, "slug": slug, "end": end,
+                                      "side": side, "price": price, "n": CONTRACTS,
+                                      "fee": f, "seconds_in": round(into),
+                                      "btc_start": btc_start, "btc_entry": btc})
+                    log(f"PAPER BUY [{name}] {side} {CONTRACTS} @ {price:.2f}")
+                else:
+                    _, name, side, entry, px, why, pnl, fees = e
+                    append_csv(TRADES_FILE, [
+                        datetime.fromtimestamp(end, timezone.utc).isoformat(),
+                        name, slug, side, entry, CONTRACTS, fees, "", btc_start, "",
+                        btc, "", pnl > 0, pnl, f"sold_{why}@{px:.2f}"], TRADE_HEADER)
+                    log(f"PAPER SELL [{name}] {side} @ {px:.2f} ({why}) pnl={pnl}")
+
         live_open = live_settle(client, live_open, now)
 
         for p in pending[:]:
@@ -835,7 +933,7 @@ def cmd_report():
             l = [float(r["pnl"]) for r in rs if float(r["pnl"]) <= 0]
             aw = sum(w) / len(w) if w else 0
             al = sum(l) / len(l) if l else 0
-            be_txt = "n/a" if name in ("scalp", "ALL") else f"{be:.1%}"
+            be_txt = "n/a" if name in ("scalp", "pct_scalp", "ALL") else f"{be:.1%}"
             lines.append(f"| {name} | {n} | {wins / n:.1%} | {be_txt} | "
                          f"{pnl:+.2f} | {pnl / n:+.3f} | {aw:+.2f} / {al:+.2f} | {streak} |")
         lines += ["", "**How to read:** a strategy is only interesting if its win rate "
