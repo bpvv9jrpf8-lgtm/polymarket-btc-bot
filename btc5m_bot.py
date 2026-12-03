@@ -23,19 +23,24 @@ import urllib.request
 from datetime import datetime, timezone
 
 # ------------------------------------------------------------------ settings
-SEARCH_QUERIES = ["bitcoin up or down", "btc up or down", "bitcoin 5 minute"]
+SEARCH_QUERIES = ["bitcoin up or down", "btc up or down", "bitcoin hourly"]
 SLUG_MUST_CONTAIN = ["btc"]
-SLUG_ANY_OF = ["5m", "5-min", "5min", "five-min"]
+SLUG_ANY_OF = ["updown", "up-or-down"]
 
 POLL_SEC = 5
-WINDOW_SEC = 300
+# Which BTC Up/Down market family this process trades: 5m, 15m or 1h.
+HORIZON = os.environ.get("HORIZON", "5m")
+WINDOW_SEC = {"5m": 300, "15m": 900, "1h": 3600}[HORIZON]
+SCALE = WINDOW_SEC / 300          # strategy timings were designed for 5 minutes
+# slug spellings to try for this horizon (first one that exists wins)
+SLUG_TAGS = {"5m": ["5m"], "15m": ["15m"], "1h": ["1h", "60m", "hourly"]}[HORIZON]
 CONTRACTS = 10                 # paper size per trade
 FEE_COEF = 0.0695              # taker fee = coef * n * p * (1 - p)
 TAKER_REBATE = 0.70            # API promo through Dec 31, 2026
 
-DATA_DIR = "data"
+DATA_DIR = "data" if HORIZON == "5m" else os.path.join("data", HORIZON)
 TRADES_FILE = os.path.join(DATA_DIR, "paper_trades.csv")
-REPORT_FILE = "REPORT.md"
+REPORT_FILE = "REPORT.md" if HORIZON == "5m" else f"REPORT_{HORIZON}.md"
 
 # ------------------------------------------------------------------ utils
 
@@ -140,31 +145,38 @@ def find_btc_markets(client):
     return list(found.values())
 
 
-def window_slugs(start_ts):
+def window_slugs(start_ts, tag=None):
     """Polymarket US naming (seen live): event 'btc-updown-5m-2026-11-30-2330z',
     tradeable market inside it 'cpc-btc-updown-5m-2026-11-30-2330z'."""
-    ev = "btc-updown-5m-" + datetime.fromtimestamp(
+    tag = tag or SLUG_TAGS[0]
+    ev = f"btc-updown-{tag}-" + datetime.fromtimestamp(
         start_ts, timezone.utc).strftime("%Y-%m-%d-%H%M") + "z"
     return ev, "cpc-" + ev
 
 
 def pick_current(client, now):
-    """Return (market_slug, window_end) for the 5-min window running now."""
+    """Return (market_slug, window_end) for the window running now."""
+    global SLUG_TAGS
     start = int(now // WINDOW_SEC * WINDOW_SEC)
-    ev, mk = window_slugs(start)
-    try:
-        client.markets.retrieve_by_slug(mk)
-        return mk, start + WINDOW_SEC
-    except Exception as e:
-        log(f"market {mk} not found directly ({e}); trying event {ev}")
-    try:
-        event = client.events.retrieve_by_slug(ev)
-        for d in walk(event):
-            s = d.get("slug")
-            if isinstance(s, str) and s.startswith("cpc-btc-updown-5m-"):
-                return s, start + WINDOW_SEC
-    except Exception as e:
-        log(f"event {ev} lookup failed: {e}")
+    for tag in list(SLUG_TAGS):
+        ev, mk = window_slugs(start, tag)
+        try:
+            client.markets.retrieve_by_slug(mk)
+            if SLUG_TAGS[0] != tag:            # remember the spelling that works
+                SLUG_TAGS = [tag] + [t for t in SLUG_TAGS if t != tag]
+            return mk, start + WINDOW_SEC
+        except Exception:
+            pass
+        try:
+            event = client.events.retrieve_by_slug(ev)
+            for d in walk(event):
+                sl = d.get("slug")
+                if isinstance(sl, str) and sl.startswith(f"cpc-btc-updown-{tag}-"):
+                    return sl, start + WINDOW_SEC
+        except Exception:
+            pass
+    log(f"no {HORIZON} market found for window starting "
+        f"{datetime.fromtimestamp(start, timezone.utc):%H:%M}Z (tried {SLUG_TAGS})")
     return None, None
 
 
@@ -290,12 +302,12 @@ def s_candles(c):
 
 
 STRATEGIES = [
-    {"name": "momentum", "at_sec": 120, "fn": s_momentum},
-    {"name": "late_favorite", "at_sec": 240, "fn": s_late_favorite},
-    {"name": "fade", "at_sec": 100, "fn": s_fade},
-    {"name": "candles", "at_sec": 125, "fn": s_candles},
+    {"name": "momentum", "at_sec": 120 * SCALE, "fn": s_momentum},
+    {"name": "late_favorite", "at_sec": 240 * SCALE, "fn": s_late_favorite},
+    {"name": "fade", "at_sec": 100 * SCALE, "fn": s_fade},
+    {"name": "candles", "at_sec": 125 * SCALE, "fn": s_candles},
 ]
-DECIDE_GRACE_SEC = 30   # a strategy gets this long after at_sec to act
+DECIDE_GRACE_SEC = 30 * SCALE   # a strategy gets this long after at_sec to act
 
 # ------------------------------------------------------------------ scalping
 # Buy when the last few 1-minute candles (built from our own 5-second BTC
@@ -304,9 +316,9 @@ DECIDE_GRACE_SEC = 30   # a strategy gets this long after at_sec to act
 # Buying pays the ask; selling receives the bid; a taker fee is paid both ways.
 
 SCALP = {
-    "start": 60,        # earliest entry (seconds into window)
-    "last_entry": 210,  # latest entry
-    "exit_by": 255,     # time stop: sell no matter what
+    "start": 60 * SCALE,        # earliest entry (seconds into window)
+    "last_entry": 210 * SCALE,  # latest entry
+    "exit_by": 255 * SCALE,     # time stop: sell no matter what
     "tp": 0.06,         # take profit: +6 cents
     "sl": 0.04,         # stop loss: -4 cents
     "candles": 3,       # last N closed 1-min candles must agree
@@ -374,7 +386,7 @@ def scalp_pnl(entry, exit_px, n):
 # (c) how much BTC has been moving lately. Buy only when the market price is
 # cheaper than that chance by more than `edge` (after fees). Hold to the end.
 
-FAIR = {"start": 60, "stop": 270, "edge": 0.03, "vol_window": 600,
+FAIR = {"start": 60 * SCALE, "stop": WINDOW_SEC - 30, "edge": 0.03, "vol_window": 600,
         "min_px": 0.05, "max_px": 0.95}
 # Run two settings side by side so live paper data shows which holds up.
 FAIR_VARIANTS = {"fair_03": dict(FAIR, edge=0.03), "fair_10": dict(FAIR, edge=0.10),
@@ -606,6 +618,13 @@ def record_trade(pos, up_won, method):
 
 def cmd_inspect(client):
     now = time.time()
+    try:   # list every BTC up/down slug the search can see (to learn naming)
+        seen = sorted({m["slug"] for m in find_btc_markets(client)})
+        print(f"BTC up/down slugs seen ({len(seen)}):")
+        for sl in seen[:40]:
+            print("   ", sl)
+    except Exception as e:
+        print("slug scan error:", e)
     slug, end = pick_current(client, now)
     print(f"Current market: {slug}  ({(end or now) - now:.0f}s left)")
     if slug:
@@ -643,7 +662,7 @@ def cmd_run(client, minutes=None):
     decided, positions, pending = set(), [], []
     hist, scalp, scalp_done, fair_done = [], None, False, set()
     lc, live_open = None, []
-    if live_wanted():
+    if live_wanted() and HORIZON == "5m":
         try:
             lc = live_client()
             lc.account.balances()          # auth check (amount never printed)
@@ -672,7 +691,7 @@ def cmd_run(client, minutes=None):
                 break
             slug, end = pick_current(client, now)
             if not slug:
-                log("No BTC 5-min market found; retry in 20s.")
+                log(f"No BTC {HORIZON} market found; retry in 20s.")
                 time.sleep(20)
                 continue
             late_join = now - (end - WINDOW_SEC) > 15
@@ -788,7 +807,7 @@ def cmd_run(client, minutes=None):
 
 
 def cmd_report():
-    lines = ["# BTC 5-min paper trading report", "",
+    lines = [f"# BTC {HORIZON} paper trading report", "",
              f"Updated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC",
              "", "Paper money only. No real orders.", ""]
     rows = []

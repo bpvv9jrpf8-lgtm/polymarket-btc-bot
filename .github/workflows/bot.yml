@@ -2,8 +2,8 @@ name: btc5m-paper-bot
 
 on:
   schedule:
-    - cron: "17 * * * *"    # hourly; extra triggers just queue behind a running bot
-  workflow_dispatch:         # "Run workflow" button (works from phone)
+    - cron: "17 * * * *"    # backup trigger; runs also chain themselves
+  workflow_dispatch:
     inputs:
       minutes:
         description: "Minutes to run"
@@ -21,6 +21,12 @@ jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        horizon: ["5m", "15m", "1h"]
+    env:
+      HORIZON: ${{ matrix.horizon }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -30,7 +36,7 @@ jobs:
       - name: Inspect markets
         run: python btc5m_bot.py inspect
         continue-on-error: true
-      - name: Paper trade (+ live if switched on)
+      - name: Paper trade (+ live on 5m if switched on)
         env:
           LIVE_TRADING: ${{ vars.LIVE_TRADING }}
           POLYMARKET_KEY_ID: ${{ secrets.POLYMARKET_KEY_ID }}
@@ -43,11 +49,11 @@ jobs:
           python backtest.py > /dev/null || true
           git config user.name "btc5m-bot"
           git config user.email "btc5m-bot@users.noreply.github.com"
-          git add -A data REPORT.md BACKTEST.md || true
-          git commit -m "data $(date -u +%F_%H%M)" || exit 0
-          for i in 1 2 3; do git pull --rebase && git push && break; sleep 5; done
+          git add -A data REPORT*.md BACKTEST*.md || true
+          git commit -m "data ${HORIZON} $(date -u +%F_%H%M)" || exit 0
+          for i in 1 2 3 4 5; do git pull --rebase && git push && break; sleep $((RANDOM % 10 + 3)); done
       - name: Start the next run (keeps the bot going 24/7)
-        if: always() && (github.event_name == 'schedule' || inputs.minutes == '335')
+        if: always() && matrix.horizon == '5m' && (github.event_name == 'schedule' || inputs.minutes == '335')
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run bot.yml --ref main -f minutes=335 || true

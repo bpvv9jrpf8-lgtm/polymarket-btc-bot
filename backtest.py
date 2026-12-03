@@ -11,6 +11,7 @@ the windows and then CHECKED on the second half (which they never saw).
 
 import bisect
 import csv
+import os
 import glob
 import itertools
 from collections import defaultdict
@@ -18,15 +19,15 @@ from datetime import datetime
 
 import btc5m_bot as b
 
-OUT = "BACKTEST.md"
+OUT = "BACKTEST.md" if b.HORIZON == "5m" else f"BACKTEST_{b.HORIZON}.md"
 
 
 def load_windows():
     wins = defaultdict(list)
-    for path in sorted(glob.glob("data/ticks-*.csv")):
+    for path in sorted(glob.glob(os.path.join(b.DATA_DIR, "ticks-*.csv"))):
         with open(path) as f:
             for r in csv.DictReader(f):
-                if not r["slug"].startswith("cpc-btc-updown-5m-"):
+                if not r["slug"].startswith("cpc-btc-updown-"):
                     continue
                 wins[r["slug"]].append({
                     "ts": datetime.fromisoformat(r["utc"]).timestamp(),
@@ -45,7 +46,7 @@ def load_windows():
     out = []
     for slug, ticks in sorted(wins.items()):
         ticks.sort(key=lambda t: t["ts"])
-        if not ticks or ticks[0]["into"] > 15 or ticks[-1]["into"] < 270:
+        if not ticks or ticks[0]["into"] > 15 or ticks[-1]["into"] < b.WINDOW_SEC - 30:
             continue                       # need the whole window
         up = settled.get(slug, infer_outcome(ticks))
         if up is None:
@@ -163,7 +164,7 @@ def main():
     hist = btc_history(windows)
     half = len(windows) // 2
     train, test = windows[:half], windows[half:]
-    hrs = len(windows) * 5 / 60
+    hrs = len(windows) * b.WINDOW_SEC / 3600
     L = [f"# Backtest on recorded data", "",
          f"Windows with full data: **{len(windows)}** (~{hrs:.1f} hours of trading). "
          f"Size {b.CONTRACTS} contracts per trade. Fees included.", "",
