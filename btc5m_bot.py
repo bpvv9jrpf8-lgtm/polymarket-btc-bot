@@ -730,6 +730,10 @@ def cmd_inspect(client):
 
 def cmd_run(client, minutes=None):
     deadline = time.time() + minutes * 60 if minutes else None
+    if deadline and WINDOW_SEC > 300:
+        # the loop stops at the first window end after the deadline; leave room
+        # so a 1h window cannot push the job past GitHub's 6-hour limit
+        deadline -= WINDOW_SEC - 300
     log(f"Paper trading started ({len(STRATEGIES) + 4 + len(FAIR_VARIANTS)} strategies, {HORIZON}) -- NO real orders.")
     slug = end = btc_start = None
     late_join = False
