@@ -1,6 +1,6 @@
-# BTC 5-min paper trading report
+# BTC 5m paper trading report
 
-Updated: 2026-12-03 07:13 UTC
+Updated: 2026-12-03 07:14 UTC
 
 Paper money only. No real orders.
 
