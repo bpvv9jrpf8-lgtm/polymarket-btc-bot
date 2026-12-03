@@ -1,0 +1,7 @@
+window_end_utc,strategy,slug,side,entry_price,contracts,fee,seconds_in,btc_start,btc_entry,btc_end,up_won,won,pnl,method
+2026-12-03T07:45:00+00:00,fair_03,cpc-btc-updown-15m-2026-12-03-0730z,UP,0.19,10,0.0321,182,56123.435,55927.375,56143.315,True,True,8.0679,settlement
+2026-12-03T07:45:00+00:00,fair_10,cpc-btc-updown-15m-2026-12-03-0730z,UP,0.19,10,0.0321,182,56123.435,55927.375,56143.315,True,True,8.0679,settlement
+2026-12-03T07:45:00+00:00,fair_fav,cpc-btc-updown-15m-2026-12-03-0730z,UP,0.5,10,0.0521,284,56123.435,56327.99,56143.315,True,True,4.9479,settlement
+2026-12-03T07:45:00+00:00,momentum,cpc-btc-updown-15m-2026-12-03-0730z,UP,0.38,10,0.0491,365,56123.435,56201.645,56143.315,True,True,6.1509,settlement
+2026-12-03T07:45:00+00:00,late_favorite,cpc-btc-updown-15m-2026-12-03-0730z,UP,0.85,10,0.0266,725,56123.435,56292.96,56143.315,True,True,1.4734,settlement
+2026-12-03T08:00:00+00:00,scalp,cpc-btc-updown-15m-2026-12-03-0745z,UP,0.64,10,0.0901,185,56143.315,56212.98,56240.725,,True,0.7099,sold_tp@0.72
