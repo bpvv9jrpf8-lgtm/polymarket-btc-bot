@@ -1,21 +1,21 @@
 # BTC 1h paper trading report
 
-Updated: 2026-12-04 01:00 UTC
+Updated: 2026-12-04 07:00 UTC
 
 Paper money only. No real orders.
 
 | Strategy | Trades | Win rate | Break-even | P&L ($) | $ per trade | Avg win / loss | Worst losing streak |
 |---|---|---|---|---|---|---|---|
-| control_random | 6 | 66.7% | 49.3% | +10.14 | +1.690 | +4.81 / -4.55 | 2 |
-| fair_03 | 9 | 44.4% | 31.3% | +11.43 | +1.270 | +6.38 / -2.82 | 2 |
-| fair_10 | 9 | 22.2% | 45.0% | -20.88 | -2.321 | +4.20 / -4.18 | 7 |
-| fair_fav | 9 | 66.7% | 65.2% | +0.90 | +0.100 | +3.54 / -6.78 | 1 |
-| late_favorite | 3 | 66.7% | 81.7% | -4.59 | -1.531 | +1.77 / -8.13 | 1 |
-| maker_fav | 5 | 60.0% | 87.2% | -13.60 | -2.720 | +1.00 / -8.30 | 1 |
-| momentum | 4 | 50.0% | 61.5% | -4.80 | -1.199 | +3.60 / -6.00 | 1 |
-| pct_scalp | 9 | 22.2% | n/a | -2.66 | -0.295 | +1.52 / -0.81 | 4 |
-| scalp | 8 | 12.5% | n/a | -4.55 | -0.569 | +1.70 / -0.89 | 4 |
-| ALL | 62 | 41.9% | n/a | -28.61 | -0.461 | +3.57 / -3.37 | 5 |
+| control_random | 11 | 45.5% | 57.9% | -14.13 | -1.285 | +4.06 / -5.74 | 3 |
+| fair_03 | 14 | 42.9% | 32.9% | +13.41 | +0.958 | +6.12 / -2.92 | 4 |
+| fair_10 | 12 | 41.7% | 44.1% | -3.42 | -0.285 | +5.17 / -4.18 | 7 |
+| fair_fav | 14 | 71.4% | 66.2% | +6.68 | +0.477 | +3.51 / -7.12 | 1 |
+| late_favorite | 7 | 57.1% | 85.3% | -19.88 | -2.840 | +1.28 / -8.33 | 2 |
+| maker_fav | 8 | 50.0% | 86.4% | -29.10 | -3.638 | +1.05 / -8.32 | 2 |
+| momentum | 6 | 50.0% | 61.7% | -7.29 | -1.215 | +3.45 / -5.88 | 1 |
+| pct_scalp | 14 | 42.9% | n/a | +1.41 | +0.101 | +1.38 / -0.86 | 4 |
+| scalp | 12 | 8.3% | n/a | -6.82 | -0.568 | +1.70 / -0.77 | 7 |
+| ALL | 98 | 44.9% | n/a | -59.14 | -0.604 | +3.36 / -3.83 | 5 |
 
 **How to read:** a strategy is only interesting if its win rate beats its break-even AND it has 200+ trades. Fewer trades = luck. Scalp: judge by $ per trade (it sells early, so break-even does not apply).
 
